@@ -2,7 +2,7 @@ import type { ImageFile } from '../types'
 
 export type Pos = { x: number; y: number }
 export type Rect = Pos & { w: number; h: number }
-export type Edits = { positions: Record<string, Pos>; mark: Rect | null }
+export type Edits = { positions: Record<string, Pos> }
 export type Draft = {
   images: Array<Omit<ImageFile, 'url'> & { blob: Blob }>
   activeIdx: number

@@ -13,7 +13,7 @@ const SESSION_KEY = 'scp_session_v1'
 
 interface StoredImage { id: string; name: string; dataUrl: string; width: number; height: number }
 
-const EMPTY_EDITS: Edits = { positions: {}, mark: null }
+const EMPTY_EDITS: Edits = { positions: {} }
 
 async function toDataUrl(objectUrl: string): Promise<string> {
   const blob = await fetch(objectUrl).then(r => r.blob())
@@ -69,7 +69,6 @@ export default function App() {
 
   const [edits, setEdits] = useState<Record<string, Edits>>(() => 'edits' in _initialSession ? _initialSession.edits ?? {} : {})
   const [showSafeZone, setShowSafeZone] = useState(true)
-  const [markMode, setMarkMode] = useState(false)
   const [draftExists, setDraftExists] = useState(false)
   const [draftBusy, setDraftBusy] = useState(false)
   const [notice, setNotice] = useState('')
@@ -77,7 +76,7 @@ export default function App() {
   const canCopyImage = typeof ClipboardItem !== 'undefined' && Boolean(navigator.clipboard?.write)
   const operationPending = useRef(false)
   const activeImage = images[activeIdx]
-  const { positions, mark: markRect } = edits[activeImage?.id] ?? EMPTY_EDITS
+  const { positions } = edits[activeImage?.id] ?? EMPTY_EDITS
 
   useEffect(() => {
     let current = true
@@ -92,12 +91,6 @@ export default function App() {
       const edit = prev[id] ?? EMPTY_EDITS
       return { ...prev, [id]: { ...edit, positions: { ...edit.positions, [formatId]: pos } } }
     })
-  }
-
-  const handleMarkRect = (mark: Rect | null) => {
-    if (!activeImage) return
-    const id = activeImage.id
-    setEdits(prev => ({ ...prev, [id]: { ...(prev[id] ?? EMPTY_EDITS), mark } }))
   }
 
   const updateDraft = async (action: 'save' | 'restore' | 'delete') => {
@@ -143,10 +136,8 @@ export default function App() {
     setDraftBusy(true)
     try {
       const example = await loadImageFile(await createExample())
-      setEdits(prev => ({ ...prev, [example.id]: { positions: {}, mark: { x: 764, y: 104, w: 124, h: 60 } } }))
       setImages([example])
       setActiveIdx(0)
-      setMarkMode(false)
       setShowSafeZone(true)
     } catch {
       setNotice('Не удалось открыть пример.')
@@ -173,13 +164,6 @@ export default function App() {
     return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }
   }, [activeImage, positions])
 
-  const validMark = markRect && markRect.w >= 5 && markRect.h >= 5 ? markRect : null
-
-  const markInSafeZone = validMark && safeZone
-    && validMark.x >= safeZone.x && validMark.y >= safeZone.y
-    && validMark.x + validMark.w <= safeZone.x + safeZone.w
-    && validMark.y + validMark.h <= safeZone.y + safeZone.h
-
   const copySafeZone = async () => {
     if (!safeZone) return
     const { x, y, w, h } = safeZone
@@ -205,7 +189,7 @@ export default function App() {
           ...getMaxCropSize(activeImage.width, activeImage.height, format.ratio),
         },
       }))
-      const png = renderReview(activeImage, formats, showSafeZone ? safeZone : null, validMark)
+      const png = renderReview(activeImage, formats, showSafeZone ? safeZone : null)
       if (copy) {
         void png.catch(() => {})
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })])
@@ -384,38 +368,11 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="relative group/mark">
-                <button
-                  onClick={() => setMarkMode(value => !value)}
-                  aria-pressed={markMode}
-                  className={`text-xs font-medium px-3 py-1.5 rounded-lg border transition-colors cursor-pointer ${
-                    markMode
-                      ? 'bg-orange-50 border-[#FC3F1D] text-[#FC3F1D]'
-                      : 'bg-white border-gray-200 text-gray-500 hover:border-gray-300'
-                  }`}
-                >
-                  {markMode ? '✏ Разметка: вкл' : '✏ Режим разметки'}
-                </button>
-                <div className="absolute right-0 top-full mt-1.5 z-50 hidden group-hover/mark:block group-focus-within/mark:block w-60 bg-gray-900 text-white text-[11px] leading-relaxed px-3 py-2 rounded-lg shadow-lg pointer-events-none">
-                  Обведите важный элемент, чтобы проверить, входит ли выделенная область в безопасную зону. Выделение можно включить в экспорт правки.
-                </div>
-              </div>
-
               <button type="button" disabled={!safeZone} onClick={() => void copySafeZone()}
                 className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium disabled:opacity-50">
                 Копировать координаты безопасной зоны
               </button>
 
-              {markMode && (
-                <span role="status" className="text-xs font-medium text-gray-700">
-                  {!validMark ? 'Нарисуйте область на любой карточке'
-                    : !safeZone ? 'У текущих рамок нет общей зоны'
-                    : markInSafeZone ? 'Выделение целиком в безопасной зоне'
-                    : 'Выделение выходит за пределы безопасной зоны'}
-                </span>
-              )}
-
-              {validMark && <button onClick={() => handleMarkRect(null)} className="text-xs underline">Убрать выделение</button>}
               <button disabled={draftBusy} onClick={() => void updateDraft('save')} className="text-xs underline">Сохранить на этом устройстве</button>
               {draftExists && <button disabled={draftBusy} onClick={() => void updateDraft('delete')} className="text-xs underline">Удалить сохранённое</button>}
             </div>
@@ -444,9 +401,6 @@ export default function App() {
                     pos={pos}
                     onPosChange={(newPos) => handlePosChange(fmt.id, newPos)}
                     safeZone={showSafeZone ? safeZone : null}
-                    markMode={markMode}
-                    markRect={validMark}
-                    onMarkRect={handleMarkRect}
                   />
                 )
               })}

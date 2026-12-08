@@ -11,7 +11,7 @@ function bounds(rect: Rect) {
     + '   Y ' + Math.round(rect.y) + '–' + Math.round(rect.y + rect.h) + ' px'
 }
 
-export async function renderReview(image: ImageFile, formats: ReviewFormat[], safe: Rect | null, mark: Rect | null) {
+export async function renderReview(image: ImageFile, formats: ReviewFormat[], safe: Rect | null) {
   const source = new Image()
   source.src = image.url
   await source.decode()
@@ -42,7 +42,6 @@ export async function renderReview(image: ImageFile, formats: ReviewFormat[], sa
   const legend = [
     'Оранжевая рамка — смарт-центр',
     safe && 'бирюзовая — общая зона',
-    mark && 'синий пунктир — выделение',
   ].filter(Boolean).join('   ·   ')
   ctx.fillText(legend, padding, 88, canvas.width - 2 * padding)
 
@@ -73,17 +72,15 @@ export async function renderReview(image: ImageFile, formats: ReviewFormat[], sa
     ctx.fill('evenodd')
     ctx.restore()
 
-    const outline = (rect: Rect, color: string, dash: number[] = []) => {
+    const outline = (rect: Rect, color: string) => {
       ctx.beginPath()
       rectangle(rect)
       ctx.strokeStyle = color
       ctx.lineWidth = 3
-      ctx.setLineDash(dash)
       ctx.stroke()
     }
     outline(frame, '#FC3F1D')
     if (safe) outline(safe, '#14b8a6')
-    if (mark) outline(mark, '#2563eb', [8, 5])
 
     ctx.fillStyle = '#171717'
     ctx.font = '14px system-ui'

@@ -11,9 +11,6 @@ interface Props {
   pos: Pos
   onPosChange: (pos: Pos) => void
   safeZone: Rect | null
-  markMode: boolean
-  markRect: Rect | null
-  onMarkRect: (rect: Rect | null) => void
 }
 
 function useCopyCoords() {
@@ -44,7 +41,7 @@ function CornerDot({ coords, posClass, tooltipClass }: CornerDotProps) {
   )
 }
 
-export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode, markRect, onMarkRect }: Props) {
+export function FormatCard({ image, format, pos, onPosChange, safeZone }: Props) {
   const imgRef = useRef<HTMLImageElement>(null)
   const [scale, setScale] = useState(0)
 
@@ -63,10 +60,8 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
   }, [updateScale])
 
   const moveFrame = useEffectEvent(onPosChange)
-  const resizeMark = useEffectEvent(onMarkRect)
 
   const dragRef = useRef<{ sx: number; sy: number; spx: number; spy: number } | null>(null)
-  const markDragRef = useRef<{ sx: number; sy: number } | null>(null)
 
   const startDrag = (clientX: number, clientY: number) => {
     dragRef.current = { sx: clientX, sy: clientY, spx: pos.x, spy: pos.y }
@@ -75,22 +70,6 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
   useEffect(() => {
     const onMove = (clientX: number, clientY: number) => {
       if (!imgRef.current) return
-
-      // Markup drag takes priority
-      if (markDragRef.current) {
-        const currentScale = imgRef.current.offsetWidth / image.width
-        const bb = imgRef.current.getBoundingClientRect()
-        const ix = Math.max(0, Math.min((clientX - bb.left) / currentScale, image.width))
-        const iy = Math.max(0, Math.min((clientY - bb.top) / currentScale, image.height))
-        const { sx, sy } = markDragRef.current
-        resizeMark({
-          x: Math.round(Math.min(sx, ix)),
-          y: Math.round(Math.min(sy, iy)),
-          w: Math.round(Math.abs(ix - sx)),
-          h: Math.round(Math.abs(iy - sy)),
-        })
-        return
-      }
 
       if (!dragRef.current) return
       const currentScale = imgRef.current.offsetWidth / image.width
@@ -101,13 +80,12 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
 
     const onMouseMove = (e: MouseEvent) => onMove(e.clientX, e.clientY)
     const onTouchMove = (e: TouchEvent) => {
-      if ((!dragRef.current && !markDragRef.current) || !e.touches.length) return
+      if (!dragRef.current || !e.touches.length) return
       e.preventDefault()
       onMove(e.touches[0].clientX, e.touches[0].clientY)
     }
     const onEnd = () => {
       dragRef.current = null
-      markDragRef.current = null
     }
 
     document.addEventListener('mousemove', onMouseMove)
@@ -134,16 +112,6 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
     startDrag(e.touches[0].clientX, e.touches[0].clientY)
   }
 
-  const startMark = (clientX: number, clientY: number) => {
-    if (!imgRef.current) return
-    const bb = imgRef.current.getBoundingClientRect()
-    const currentScale = imgRef.current.offsetWidth / image.width
-    const ix = Math.max(0, Math.min((clientX - bb.left) / currentScale, image.width))
-    const iy = Math.max(0, Math.min((clientY - bb.top) / currentScale, image.height))
-    markDragRef.current = { sx: ix, sy: iy }
-    onMarkRect(null)
-  }
-
   const handleReset = () => onPosChange(getDefaultPos(image.width, image.height, format.ratio))
 
   const { copied, copy } = useCopyCoords()
@@ -164,14 +132,6 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
     top: safeZone.y * scale,
     width: safeZone.w * scale,
     height: safeZone.h * scale,
-  } : null
-
-  // Mark rect in display coords
-  const mrStyle = markRect && scale > 0 && markRect.w > 2 && markRect.h > 2 ? {
-    left: markRect.x * scale,
-    top: markRect.y * scale,
-    width: markRect.w * scale,
-    height: markRect.h * scale,
   } : null
 
   return (
@@ -233,37 +193,16 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
                 top: frameTop,
                 width: frameW,
                 height: frameH,
-                cursor: markMode ? 'default' : 'move',
+                cursor: 'move',
               }}
-              onMouseDown={markMode ? undefined : handleMouseDown}
-              onTouchStart={markMode ? undefined : handleTouchStart}
+              onMouseDown={handleMouseDown}
+              onTouchStart={handleTouchStart}
             >
               <CornerDot coords={`x: ${x1}, y: ${y1}`} posClass="top-0.5 left-0.5" tooltipClass="top-5 left-0" />
               <CornerDot coords={`x: ${x2}, y: ${y1}`} posClass="top-0.5 right-0.5" tooltipClass="top-5 right-0" />
               <CornerDot coords={`x: ${x1}, y: ${y2}`} posClass="bottom-0.5 left-0.5" tooltipClass="bottom-5 left-0" />
               <CornerDot coords={`x: ${x2}, y: ${y2}`} posClass="bottom-0.5 right-0.5" tooltipClass="bottom-5 right-0" />
             </div>
-
-            {/* Markup rect display */}
-            {mrStyle && (
-              <div
-                className="absolute pointer-events-none z-[25]"
-                style={{
-                  ...mrStyle,
-                  border: '2px dashed #2563eb',
-                  boxSizing: 'border-box',
-                }}
-              />
-            )}
-
-            {/* Transparent capture overlay for markup mode */}
-            {markMode && (
-              <div
-                className="absolute inset-0 z-[30] cursor-crosshair touch-none"
-                onMouseDown={e => { e.preventDefault(); startMark(e.clientX, e.clientY) }}
-                onTouchStart={e => startMark(e.touches[0].clientX, e.touches[0].clientY)}
-              />
-            )}
           </>
         )}
       </div>
