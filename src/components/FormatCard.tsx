@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react'
 import type { Format, ImageFile } from '../types'
 import { clampPos, getDefaultPos, getMaxCropSize } from '../utils/crop'
 
@@ -49,16 +49,11 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
   const [scale, setScale] = useState(0)
 
   const { w: fw, h: fh } = getMaxCropSize(image.width, image.height, format.ratio)
-
   const updateScale = useCallback(() => {
     if (imgRef.current && imgRef.current.offsetWidth > 0) {
       setScale(imgRef.current.offsetWidth / image.width)
     }
   }, [image.width])
-
-  useEffect(() => {
-    setScale(0)
-  }, [image, format])
 
   useEffect(() => {
     if (!imgRef.current) return
@@ -67,24 +62,15 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
     return () => obs.disconnect()
   }, [updateScale])
 
-  // Use refs for callbacks to keep useEffect deps stable
-  const onPosChangeRef = useRef(onPosChange)
-  onPosChangeRef.current = onPosChange
-  const onMarkRectRef = useRef(onMarkRect)
-  onMarkRectRef.current = onMarkRect
-  const markModeRef = useRef(markMode)
-  markModeRef.current = markMode
-
-  // Keep pos in a ref so startDrag reads latest value without being a dep
-  const posRef = useRef(pos)
-  posRef.current = pos
+  const moveFrame = useEffectEvent(onPosChange)
+  const resizeMark = useEffectEvent(onMarkRect)
 
   const dragRef = useRef<{ sx: number; sy: number; spx: number; spy: number } | null>(null)
   const markDragRef = useRef<{ sx: number; sy: number } | null>(null)
 
-  const startDrag = useCallback((clientX: number, clientY: number) => {
-    dragRef.current = { sx: clientX, sy: clientY, spx: posRef.current.x, spy: posRef.current.y }
-  }, [])
+  const startDrag = (clientX: number, clientY: number) => {
+    dragRef.current = { sx: clientX, sy: clientY, spx: pos.x, spy: pos.y }
+  }
 
   useEffect(() => {
     const onMove = (clientX: number, clientY: number) => {
@@ -97,7 +83,7 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
         const ix = Math.max(0, Math.min((clientX - bb.left) / currentScale, image.width))
         const iy = Math.max(0, Math.min((clientY - bb.top) / currentScale, image.height))
         const { sx, sy } = markDragRef.current
-        onMarkRectRef.current({
+        resizeMark({
           x: Math.round(Math.min(sx, ix)),
           y: Math.round(Math.min(sy, iy)),
           w: Math.round(Math.abs(ix - sx)),
@@ -110,11 +96,12 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
       const currentScale = imgRef.current.offsetWidth / image.width
       const dx = (clientX - dragRef.current.sx) / currentScale
       const dy = (clientY - dragRef.current.sy) / currentScale
-      onPosChangeRef.current(clampPos(dragRef.current.spx + dx, dragRef.current.spy + dy, image.width, image.height, fw, fh))
+      moveFrame(clampPos(dragRef.current.spx + dx, dragRef.current.spy + dy, image.width, image.height, fw, fh))
     }
 
     const onMouseMove = (e: MouseEvent) => onMove(e.clientX, e.clientY)
     const onTouchMove = (e: TouchEvent) => {
+      if ((!dragRef.current && !markDragRef.current) || !e.touches.length) return
       e.preventDefault()
       onMove(e.touches[0].clientX, e.touches[0].clientY)
     }
@@ -127,11 +114,13 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
     document.addEventListener('mouseup', onEnd)
     document.addEventListener('touchmove', onTouchMove, { passive: false })
     document.addEventListener('touchend', onEnd)
+    document.addEventListener('touchcancel', onEnd)
     return () => {
       document.removeEventListener('mousemove', onMouseMove)
       document.removeEventListener('mouseup', onEnd)
       document.removeEventListener('touchmove', onTouchMove)
       document.removeEventListener('touchend', onEnd)
+      document.removeEventListener('touchcancel', onEnd)
     }
   }, [image.width, image.height, fw, fh])
 
@@ -145,15 +134,14 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
     startDrag(e.touches[0].clientX, e.touches[0].clientY)
   }
 
-  const handleMarkMouseDown = (e: React.MouseEvent) => {
+  const startMark = (clientX: number, clientY: number) => {
     if (!imgRef.current) return
-    e.preventDefault()
     const bb = imgRef.current.getBoundingClientRect()
     const currentScale = imgRef.current.offsetWidth / image.width
-    const ix = Math.max(0, Math.min((e.clientX - bb.left) / currentScale, image.width))
-    const iy = Math.max(0, Math.min((e.clientY - bb.top) / currentScale, image.height))
+    const ix = Math.max(0, Math.min((clientX - bb.left) / currentScale, image.width))
+    const iy = Math.max(0, Math.min((clientY - bb.top) / currentScale, image.height))
     markDragRef.current = { sx: ix, sy: iy }
-    onMarkRectRef.current(null)
+    onMarkRect(null)
   }
 
   const handleReset = () => onPosChange(getDefaultPos(image.width, image.height, format.ratio))
@@ -262,8 +250,7 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
                 className="absolute pointer-events-none z-[25]"
                 style={{
                   ...mrStyle,
-                  border: '2px dashed #10b981',
-                  background: 'rgba(16, 185, 129, 0.08)',
+                  border: '2px dashed #2563eb',
                   boxSizing: 'border-box',
                 }}
               />
@@ -272,8 +259,9 @@ export function FormatCard({ image, format, pos, onPosChange, safeZone, markMode
             {/* Transparent capture overlay for markup mode */}
             {markMode && (
               <div
-                className="absolute inset-0 z-[30] cursor-crosshair"
-                onMouseDown={handleMarkMouseDown}
+                className="absolute inset-0 z-[30] cursor-crosshair touch-none"
+                onMouseDown={e => { e.preventDefault(); startMark(e.clientX, e.clientY) }}
+                onTouchStart={e => startMark(e.touches[0].clientX, e.touches[0].clientY)}
               />
             )}
           </>

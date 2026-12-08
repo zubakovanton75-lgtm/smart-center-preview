@@ -14,11 +14,11 @@ export function Sidebar({ images, activeIdx, onSelect, onFilesAdded, onDelete }:
   const inputRef = useRef<HTMLInputElement>(null)
 
   return (
-    <aside className="w-56 min-w-[224px] bg-white border-r border-gray-200 flex flex-col overflow-hidden">
+    <aside className="w-full max-h-[38dvh] md:max-h-none md:w-56 md:min-w-[224px] bg-white border-r border-gray-200 flex flex-col overflow-hidden">
       {/* Logo */}
       <div className="px-4 pt-5 pb-4 border-b border-gray-100">
         <div className="text-[#FC3F1D] font-bold text-base leading-none">Smart Center</div>
-        <div className="text-gray-400 text-[11px] mt-1">Предпросмотр · Яндекс Директ</div>
+        <div className="text-gray-400 text-[11px] mt-1">Проверка креативов для РСЯ</div>
       </div>
 
       {/* Upload */}

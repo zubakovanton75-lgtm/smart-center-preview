@@ -4,13 +4,16 @@ import { FormatCard } from './components/FormatCard'
 import { FORMATS, MAX_FILES, MAX_FILE_SIZE_MB } from './constants'
 import { getDefaultPos, getMaxCropSize } from './utils/crop'
 import type { ImageFile } from './types'
+import { deleteDraft, readDraft, saveDraft } from './utils/draft'
+import type { Edits, Pos, Rect } from './utils/draft'
+import { createExample } from './utils/example'
+import { renderReview } from './utils/review'
 
 const SESSION_KEY = 'scp_session_v1'
 
 interface StoredImage { id: string; name: string; dataUrl: string; width: number; height: number }
 
-type Pos = { x: number; y: number }
-type Rect = { x: number; y: number; w: number; h: number }
+const EMPTY_EDITS: Edits = { positions: {}, mark: null }
 
 async function toDataUrl(objectUrl: string): Promise<string> {
   const blob = await fetch(objectUrl).then(r => r.blob())
@@ -29,14 +32,15 @@ function fromDataUrl(dataUrl: string): string {
   return URL.createObjectURL(new Blob([bytes], { type: mime }))
 }
 
-function loadSession(): { images: ImageFile[]; activeIdx: number } | null {
+function loadSession(): { images: ImageFile[]; activeIdx: number; edits?: Record<string, Edits> } | null {
   try {
     const raw = sessionStorage.getItem(SESSION_KEY)
     if (!raw) return null
-    const { images, activeIdx } = JSON.parse(raw) as { images: StoredImage[]; activeIdx: number }
+    const { images, activeIdx, edits } = JSON.parse(raw) as { images: StoredImage[]; activeIdx: number; edits?: Record<string, Edits> }
     return {
       images: images.map(s => ({ id: s.id, name: s.name, url: fromDataUrl(s.dataUrl), width: s.width, height: s.height })),
       activeIdx,
+      edits,
     }
   } catch { return null }
 }
@@ -47,7 +51,10 @@ function loadImageFile(file: File): Promise<ImageFile> {
     const img = new Image()
     img.onload = () =>
       resolve({ id: `${Date.now()}_${Math.random()}`, name: file.name, url, width: img.naturalWidth, height: img.naturalHeight })
-    img.onerror = reject
+    img.onerror = () => {
+      URL.revokeObjectURL(url)
+      reject(new Error('Не удалось открыть изображение'))
+    }
     img.src = url
   })
 }
@@ -60,35 +67,96 @@ export default function App() {
   const [isDragging, setIsDragging] = useState(false)
   const dragCounter = useRef(0)
 
-  // Positions per format (in image coords), reset when active image changes
-  const [positions, setPositions] = useState<Record<string, Pos>>({})
+  const [edits, setEdits] = useState<Record<string, Edits>>(() => 'edits' in _initialSession ? _initialSession.edits ?? {} : {})
   const [showSafeZone, setShowSafeZone] = useState(true)
   const [markMode, setMarkMode] = useState(false)
-  const [markRect, setMarkRect] = useState<Rect | null>(null)
-
-  const activeImage = activeIdx >= 0 ? images[activeIdx] : null
+  const [draftExists, setDraftExists] = useState(false)
+  const [draftBusy, setDraftBusy] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [exporting, setExporting] = useState(false)
+  const canCopyImage = typeof ClipboardItem !== 'undefined' && Boolean(navigator.clipboard?.write)
+  const operationPending = useRef(false)
+  const activeImage = images[activeIdx]
+  const { positions, mark: markRect } = edits[activeImage?.id] ?? EMPTY_EDITS
 
   useEffect(() => {
-    setPositions({})
-    setMarkRect(null)
-  }, [activeImage?.id])
-
-  const handlePosChange = useCallback((formatId: string, pos: Pos) => {
-    setPositions(prev => ({ ...prev, [formatId]: pos }))
+    let current = true
+    void readDraft().then(draft => { if (current) setDraftExists(Boolean(draft)) }).catch(() => {})
+    return () => { current = false }
   }, [])
 
-  const handleMarkRect = useCallback((rect: Rect | null) => {
-    setMarkRect(rect)
-  }, [])
-
-  const handleToggleMarkMode = () => {
-    setMarkMode(prev => {
-      if (prev) setMarkRect(null)
-      return !prev
+  const handlePosChange = (formatId: string, pos: Pos) => {
+    if (!activeImage) return
+    const id = activeImage.id
+    setEdits(prev => {
+      const edit = prev[id] ?? EMPTY_EDITS
+      return { ...prev, [id]: { ...edit, positions: { ...edit.positions, [formatId]: pos } } }
     })
   }
 
-  // Intersection of all format crop rects = guaranteed-visible area across all formats
+  const handleMarkRect = (mark: Rect | null) => {
+    if (!activeImage) return
+    const id = activeImage.id
+    setEdits(prev => ({ ...prev, [id]: { ...(prev[id] ?? EMPTY_EDITS), mark } }))
+  }
+
+  const updateDraft = async (action: 'save' | 'restore' | 'delete') => {
+    if (operationPending.current) return
+    operationPending.current = true
+    setDraftBusy(true)
+    try {
+      if (action === 'save') {
+        const stored = await Promise.all(images.map(async ({ url, ...image }) => ({
+          ...image, blob: await fetch(url).then(response => response.blob()),
+        })))
+        await saveDraft({ images: stored, activeIdx, edits })
+        setDraftExists(true)
+        setNotice('Черновик сохранён в этом браузере.')
+      } else if (action === 'restore') {
+        const draft = await readDraft()
+        if (!draft) {
+          setDraftExists(false)
+          setNotice('Сохранённый черновик не найден.')
+          return
+        }
+        const restored = draft.images.map(({ blob, ...image }) => ({ ...image, url: URL.createObjectURL(blob) }))
+        setImages(restored)
+        setActiveIdx(draft.activeIdx)
+        setEdits(draft.edits)
+        setNotice('Черновик открыт.')
+      } else {
+        await deleteDraft()
+        setDraftExists(false)
+        setNotice('Сохранённый черновик удалён.')
+      }
+    } catch {
+      setNotice('Не удалось выполнить действие. Проверьте, разрешено ли браузеру хранить данные сайта.')
+    } finally {
+      operationPending.current = false
+      setDraftBusy(false)
+    }
+  }
+
+  const tryExample = async () => {
+    if (operationPending.current) return
+    operationPending.current = true
+    setDraftBusy(true)
+    try {
+      const example = await loadImageFile(await createExample())
+      setEdits(prev => ({ ...prev, [example.id]: { positions: {}, mark: { x: 764, y: 104, w: 124, h: 60 } } }))
+      setImages([example])
+      setActiveIdx(0)
+      setMarkMode(false)
+      setShowSafeZone(true)
+    } catch {
+      setNotice('Не удалось открыть пример.')
+    } finally {
+      operationPending.current = false
+      setDraftBusy(false)
+    }
+  }
+
+  // Intersection of the simulated crop frames
   const safeZone = useMemo((): Rect | null => {
     if (!activeImage) return null
     let x1 = 0, y1 = 0
@@ -105,17 +173,62 @@ export default function App() {
     return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }
   }, [activeImage, positions])
 
-  const markInSafe = useMemo((): boolean | null => {
-    if (!markRect || !safeZone || markRect.w < 5 || markRect.h < 5) return null
-    return (
-      markRect.x >= safeZone.x &&
-      markRect.y >= safeZone.y &&
-      markRect.x + markRect.w <= safeZone.x + safeZone.w &&
-      markRect.y + markRect.h <= safeZone.y + safeZone.h
-    )
-  }, [markRect, safeZone])
+  const validMark = markRect && markRect.w >= 5 && markRect.h >= 5 ? markRect : null
+
+  const markInSafeZone = validMark && safeZone
+    && validMark.x >= safeZone.x && validMark.y >= safeZone.y
+    && validMark.x + validMark.w <= safeZone.x + safeZone.w
+    && validMark.y + validMark.h <= safeZone.y + safeZone.h
+
+  const copySafeZone = async () => {
+    if (!safeZone) return
+    const { x, y, w, h } = safeZone
+    const coords = 'Безопасная зона · пиксели оригинала\n'
+      + 'X: ' + Math.round(x) + '–' + Math.round(x + w) + ' · Y: ' + Math.round(y) + '–' + Math.round(y + h)
+    try {
+      await navigator.clipboard.writeText(coords)
+      setNotice('Координаты безопасной зоны скопированы.')
+    } catch {
+      setNotice('Не удалось скопировать координаты. ' + coords)
+    }
+  }
+
+  const exportFormats = async (copy: boolean) => {
+    if (!activeImage || exporting) return
+    setExporting(true)
+    setNotice('')
+    try {
+      const formats = FORMATS.map(format => ({
+        label: format.dims + ' — ' + format.label,
+        frame: {
+          ...(positions[format.id] ?? getDefaultPos(activeImage.width, activeImage.height, format.ratio)),
+          ...getMaxCropSize(activeImage.width, activeImage.height, format.ratio),
+        },
+      }))
+      const png = renderReview(activeImage, formats, showSafeZone ? safeZone : null, validMark)
+      if (copy) {
+        void png.catch(() => {})
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })])
+        setNotice('Картинка с четырьмя форматами скопирована.')
+      } else {
+        const url = URL.createObjectURL(await png)
+        const link = document.createElement('a')
+        link.href = url
+        link.download = activeImage.name.replace(/\.[^.]+$/, '') + '-4-формата.png'
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+        setNotice('PNG с четырьмя форматами скачан.')
+      }
+    } catch {
+      setNotice(copy ? 'Не удалось скопировать картинку. Попробуйте скачать PNG.' : 'Не удалось создать PNG.')
+    } finally {
+      setExporting(false)
+    }
+  }
 
   const handleFilesAdded = useCallback(async (fileList: FileList) => {
+    if (operationPending.current || images.length >= MAX_FILES) return
+    operationPending.current = true
     const remaining = MAX_FILES - images.length
     const files = Array.from(fileList)
       .filter(f => f.type.match(/image\/(jpeg|png)/))
@@ -131,10 +244,14 @@ export default function App() {
     }
 
     const valid = files.filter(f => f.size <= MAX_FILE_SIZE_MB * 1024 * 1024)
-    const loaded = await Promise.all(valid.map(loadImageFile))
+    const results = await Promise.allSettled(valid.map(loadImageFile))
+    operationPending.current = false
+    const loaded = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+    if (loaded.length < valid.length) setNotice('Некоторые файлы не удалось открыть. Проверьте, что это исправные JPG или PNG.')
 
     setImages(prev => {
-      const next = [...prev, ...loaded]
+      const accepted = loaded.slice(0, MAX_FILES - prev.length)
+      const next = [...prev, ...accepted]
       if (prev.length === 0 && loaded.length > 0) setActiveIdx(0)
       return next
     })
@@ -168,6 +285,7 @@ export default function App() {
       sessionStorage.removeItem(SESSION_KEY)
       return
     }
+    let current = true
     const timer = setTimeout(async () => {
       try {
         const stored: StoredImage[] = await Promise.all(
@@ -176,29 +294,35 @@ export default function App() {
             dataUrl: await toDataUrl(img.url),
           }))
         )
-        sessionStorage.setItem(SESSION_KEY, JSON.stringify({ images: stored, activeIdx }))
+        if (current) sessionStorage.setItem(SESSION_KEY, JSON.stringify({ images: stored, activeIdx, edits }))
       } catch {
         // QuotaExceededError — молча пропускаем
       }
     }, 600)
-    return () => clearTimeout(timer)
-  }, [images, activeIdx])
+    return () => { current = false; clearTimeout(timer) }
+  }, [images, activeIdx, edits])
 
   const handleDelete = useCallback((idx: number) => {
-    URL.revokeObjectURL(images[idx].url)
+    const removed = images[idx]
+    URL.revokeObjectURL(removed.url)
+    setEdits(prev => {
+      const next = { ...prev }
+      delete next[removed.id]
+      return next
+    })
     const next = images.filter((_, i) => i !== idx)
     setImages(next)
     if (next.length === 0) {
       setActiveIdx(-1)
-    } else if (activeIdx >= next.length) {
-      setActiveIdx(next.length - 1)
     } else if (activeIdx === idx) {
-      setActiveIdx(Math.max(0, idx - 1))
+      setActiveIdx(Math.min(idx, next.length - 1))
+    } else if (idx < activeIdx) {
+      setActiveIdx(activeIdx - 1)
     }
   }, [images, activeIdx])
 
   return (
-    <div className="flex h-screen overflow-hidden">
+    <div className="flex flex-col md:flex-row h-dvh overflow-hidden">
       <Sidebar
         images={images}
         activeIdx={activeIdx}
@@ -207,7 +331,7 @@ export default function App() {
         onDelete={handleDelete}
       />
 
-      <main className="flex-1 overflow-y-auto bg-[#f2f2f2]">
+      <main className="flex-1 min-w-0 overflow-y-auto bg-[#f2f2f2]">
         {isDragging && (
           <div className="fixed inset-0 z-50 bg-orange-50/90 border-4 border-dashed border-[#FC3F1D] flex items-center justify-center pointer-events-none">
             <div className="text-center">
@@ -217,13 +341,20 @@ export default function App() {
           </div>
         )}
 
+        {notice && <p role="status" className="px-6 pt-3 text-sm text-gray-700">{notice}</p>}
         {!activeImage ? (
-          <div className="flex flex-col items-center justify-center h-full text-center px-10 gap-4">
+          <div className="flex flex-col items-center justify-center min-h-full text-center px-5 py-8 gap-4">
             <div className="text-6xl opacity-20">🖼️</div>
             <h2 className="text-2xl font-bold text-gray-300">Загрузите креативы</h2>
             <p className="text-sm text-gray-400 max-w-xs leading-relaxed">
               Загрузите JPG или PNG — и сразу увидите все варианты кадрирования в форматах РСЯ Яндекс Директ
             </p>
+            <p className="text-xs text-gray-600">Креативы обрабатываются в браузере.</p>
+            <button type="button" disabled={draftBusy} onClick={tryExample} className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-semibold">Попробовать на примере</button>
+            {draftExists && <div className="flex flex-wrap justify-center gap-3 text-xs">
+              <button disabled={draftBusy} onClick={() => void updateDraft('restore')} className="underline">Открыть сохранённый черновик</button>
+              <button disabled={draftBusy} onClick={() => void updateDraft('delete')} className="underline">Удалить сохранённое</button>
+            </div>}
           </div>
         ) : (
           <div className="p-6">
@@ -239,6 +370,7 @@ export default function App() {
               <div className="relative group/safe">
                 <button
                   onClick={() => setShowSafeZone(v => !v)}
+                  aria-pressed={showSafeZone}
                   className={`text-xs font-medium px-3 py-1.5 rounded-lg border transition-colors cursor-pointer ${
                     showSafeZone
                       ? 'bg-teal-50 border-teal-400 text-teal-700'
@@ -247,14 +379,15 @@ export default function App() {
                 >
                   {showSafeZone ? '✓ ' : ''}Безопасная зона
                 </button>
-                <div className="absolute left-0 top-full mt-1.5 z-50 hidden group-hover/safe:block w-64 bg-gray-900 text-white text-[11px] leading-relaxed px-3 py-2 rounded-lg shadow-lg pointer-events-none">
-                  Бирюзовый прямоугольник — область, которая гарантированно видна во всех 5 форматах РСЯ одновременно. Размещайте ключевые элементы внутри.
+                <div className="absolute left-0 top-full mt-1.5 z-50 hidden group-hover/safe:block group-focus-within/safe:block w-64 bg-gray-900 text-white text-[11px] leading-relaxed px-3 py-2 rounded-lg shadow-lg pointer-events-none">
+                  Бирюзовая область попадает во все четыре текущие рамки. Фактическое кадрирование зависит от места показа в Директе.
                 </div>
               </div>
 
               <div className="relative group/mark">
                 <button
-                  onClick={handleToggleMarkMode}
+                  onClick={() => setMarkMode(value => !value)}
+                  aria-pressed={markMode}
                   className={`text-xs font-medium px-3 py-1.5 rounded-lg border transition-colors cursor-pointer ${
                     markMode
                       ? 'bg-orange-50 border-[#FC3F1D] text-[#FC3F1D]'
@@ -263,28 +396,44 @@ export default function App() {
                 >
                   {markMode ? '✏ Разметка: вкл' : '✏ Режим разметки'}
                 </button>
-                <div className="absolute left-0 top-full mt-1.5 z-50 hidden group-hover/mark:block w-64 bg-gray-900 text-white text-[11px] leading-relaxed px-3 py-2 rounded-lg shadow-lg pointer-events-none">
-                  Нарисуйте область на изображении — и сразу узнаете, попадёт ли она в безопасную зону всех 5 форматов РСЯ. Удобно, чтобы проверить логотип, текст или лицо.
+                <div className="absolute right-0 top-full mt-1.5 z-50 hidden group-hover/mark:block group-focus-within/mark:block w-60 bg-gray-900 text-white text-[11px] leading-relaxed px-3 py-2 rounded-lg shadow-lg pointer-events-none">
+                  Обведите важный элемент, чтобы проверить, входит ли выделенная область в безопасную зону. Выделение можно включить в экспорт правки.
                 </div>
               </div>
 
-              {markMode && markRect && markInSafe !== null && (
-                <span className={`text-xs font-semibold px-3 py-1.5 rounded-lg border ${
-                  markInSafe
-                    ? 'bg-green-50 border-green-300 text-green-700'
-                    : 'bg-red-50 border-red-300 text-red-600'
-                }`}>
-                  {markInSafe ? '✓ Область в безопасной зоне' : '✗ Выходит за пределы'}
+              <button type="button" disabled={!safeZone} onClick={() => void copySafeZone()}
+                className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium disabled:opacity-50">
+                Копировать координаты безопасной зоны
+              </button>
+
+              {markMode && (
+                <span role="status" className="text-xs font-medium text-gray-700">
+                  {!validMark ? 'Нарисуйте область на любой карточке'
+                    : !safeZone ? 'У текущих рамок нет общей зоны'
+                    : markInSafeZone ? 'Выделение целиком в безопасной зоне'
+                    : 'Выделение выходит за пределы безопасной зоны'}
                 </span>
               )}
 
-              {markMode && (!markRect || (markRect.w < 5 && markRect.h < 5)) && (
-                <span className="text-xs text-gray-400 italic">Нарисуйте область на любом формате</span>
-              )}
-
+              {validMark && <button onClick={() => handleMarkRect(null)} className="text-xs underline">Убрать выделение</button>}
+              <button disabled={draftBusy} onClick={() => void updateDraft('save')} className="text-xs underline">Сохранить на этом устройстве</button>
+              {draftExists && <button disabled={draftBusy} onClick={() => void updateDraft('delete')} className="text-xs underline">Удалить сохранённое</button>}
             </div>
 
-            <div className="grid gap-5" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))' }}>
+            <div className="mb-4 flex flex-wrap items-center gap-2">
+              {canCopyImage && (
+                <button type="button" disabled={exporting} onClick={() => void exportFormats(true)}
+                  className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-semibold disabled:opacity-50">
+                  Скопировать 4 формата
+                </button>
+              )}
+              <button type="button" disabled={exporting} onClick={() => void exportFormats(false)}
+                className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-semibold disabled:opacity-50">
+                Скачать 4 формата в PNG
+              </button>
+            </div>
+
+            <div className="grid gap-5" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(280px, 100%), 1fr))' }}>
               {FORMATS.map(fmt => {
                 const pos = positions[fmt.id] ?? getDefaultPos(activeImage.width, activeImage.height, fmt.ratio)
                 return (
@@ -296,7 +445,7 @@ export default function App() {
                     onPosChange={(newPos) => handlePosChange(fmt.id, newPos)}
                     safeZone={showSafeZone ? safeZone : null}
                     markMode={markMode}
-                    markRect={markMode ? markRect : null}
+                    markRect={validMark}
                     onMarkRect={handleMarkRect}
                   />
                 )
